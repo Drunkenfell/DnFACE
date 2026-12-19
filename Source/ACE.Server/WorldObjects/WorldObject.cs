@@ -5,10 +5,11 @@ using System.Linq;
 using System.Numerics;
 using System.Text;
 
-using log4net;
+using Microsoft.Extensions.Logging;
 
 using ACE.Common;
 using ACE.Common.Extensions;
+using ACE.Common.Logging;
 using ACE.Database;
 using ACE.Entity;
 using ACE.Entity.Enum;
@@ -38,7 +39,7 @@ namespace ACE.Server.WorldObjects
     /// </summary>
     public abstract partial class WorldObject : IActor
     {
-        private static readonly ILog log = LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
+        private static readonly ILogger log = LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
 
         /// <summary>
         /// If this object was created from a weenie (and not a database biota), this is the source.
@@ -336,6 +337,7 @@ namespace ACE.Server.WorldObjects
 
             // check if target object was reached
             var isVisible = transition.CollisionInfo.CollideObject.FirstOrDefault(c => c.ID == wo.PhysicsObj.ID) != null;
+            Physics.Animation.Transition.Release(transition);
             return isVisible;
         }
 
@@ -374,6 +376,7 @@ namespace ACE.Server.WorldObjects
 
             // check if target object was reached
             var isVisible = transition.CollisionInfo.CollideObject.FirstOrDefault(c => c.ID == PhysicsObj.ID) != null;
+            Physics.Animation.Transition.Release(transition);
             return isVisible;
         }
 
@@ -396,6 +399,7 @@ namespace ACE.Server.WorldObjects
 
             // check if target object was reached
             var isVisible = transition.CollisionInfo.CollideObject.FirstOrDefault(c => c.ID == wo.PhysicsObj.ID) != null;
+            Physics.Animation.Transition.Release(transition);
             return isVisible;
         }
 
@@ -425,6 +429,7 @@ namespace ACE.Server.WorldObjects
 
             // check if target object was reached
             var isVisible = transition.CollisionInfo.CollideObject.FirstOrDefault(c => c.ID == PhysicsObj.ID) != null;
+            Physics.Animation.Transition.Release(transition);
             return isVisible;
         }
 
@@ -940,7 +945,7 @@ namespace ACE.Server.WorldObjects
                 var rawState = new Physics.Animation.RawMotionState();
                 rawState.ForwardCommand = 0;    // always 0? must be this for monster sleep animations (skeletons, golems)
                                                 // else the monster will immediately wake back up..
-                rawState.CurrentHoldKey = HoldKey.Run;
+                rawState.CurrentHoldKey = motionInterp.RawState.CurrentHoldKey;
                 rawState.CurrentStyle = (uint)motionCommand;
 
                 if (!PhysicsObj.IsMovingOrAnimating)

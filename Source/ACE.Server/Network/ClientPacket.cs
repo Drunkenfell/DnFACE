@@ -1,15 +1,16 @@
 using System;
 using System.IO;
 
-using log4net;
+using Microsoft.Extensions.Logging;
 
 using ACE.Common.Cryptography;
+using ACE.Common.Logging;
 
 namespace ACE.Server.Network
 {
     public class ClientPacket : Packet
     {
-        private static readonly ILog packetLog = LogManager.GetLogger(System.Reflection.Assembly.GetEntryAssembly(), "Packets");
+        private static readonly ILogger packetLog = LogManager.GetLogger("Packets");
 
         public static int MaxPacketSize { get; } = 1024;
 
@@ -31,24 +32,53 @@ namespace ACE.Server.Network
                 if (Header.Size > bufferSize - PacketHeader.HeaderSize)
                     return false;
 
-                Data = new MemoryStream(buffer, PacketHeader.HeaderSize, Header.Size, false, true);
-                DataReader = new BinaryReader(Data);
-                HeaderOptional.Unpack(DataReader, Header);
+                // The packets of the handshake carry data that the Packets/PacketInbound classes read on through DataReader
+                if (Header.HasFlag(PacketHeaderFlags.LoginRequest | PacketHeaderFlags.WorldLoginRequest | PacketHeaderFlags.ConnectResponse))
+                    return UnpackWithReader(buffer);
+
+                // Every other packet is read straight from the buffer: Data and DataReader stay null
+                HeaderOptional.Unpack(buffer, PacketHeader.HeaderSize, Header.Size, Header);
 
                 if (!HeaderOptional.IsValid)
                     return false;
 
-                if (!ReadFragments())
-                    return false;
+                if (Header.HasFlag(PacketHeaderFlags.BlobFragments))
+                {
+                    var offset = PacketHeader.HeaderSize + (int)HeaderOptional.Size;
+                    var end = PacketHeader.HeaderSize + Header.Size;
+
+                    while (offset != end)
+                    {
+                        var fragment = new ClientPacketFragment();
+                        if (!fragment.Unpack(buffer, ref offset, end)) return false;
+
+                        Fragments.Add(fragment);
+                    }
+                }
 
                 return true;
             }
             catch (Exception ex)
             {
-                packetLog.Error("Invalid packet data", ex);
+                packetLog.LogError(ex, "Invalid packet data");
 
                 return false;
             }
+        }
+
+        private bool UnpackWithReader(byte[] buffer)
+        {
+            Data = new MemoryStream(buffer, PacketHeader.HeaderSize, Header.Size, false, true);
+            DataReader = new BinaryReader(Data);
+            HeaderOptional.Unpack(DataReader, Header);
+
+            if (!HeaderOptional.IsValid)
+                return false;
+
+            if (!ReadFragments())
+                return false;
+
+            return true;
         }
 
         private bool ReadFragments()
@@ -150,13 +180,13 @@ namespace ACE.Server.Network
             {
                 if (headerChecksum + payloadChecksum == Header.Checksum)
                 {
-                    if (packetLog.IsDebugEnabled)
-                        packetLog.DebugFormat("{0}", this);
+                    if (packetLog.IsEnabled(LogLevel.Debug))
+                        packetLog.LogDebug("{Value}", this);
                     return true;
                 }
 
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("{0}, Checksum Failed", this);
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("{Value}, Checksum Failed", this);
             }
 
             NetworkStatistics.C2S_CRCErrors_Aggregate_Increment();

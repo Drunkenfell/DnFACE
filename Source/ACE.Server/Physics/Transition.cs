@@ -160,7 +160,7 @@ namespace ACE.Server.Physics.Animation
 
             for (var i = 0; i < CellArray.Cells.Count; i++)
             {
-                var cell = CellArray.Cells.Values.ElementAt(i);
+                var cell = CellArray.GetCellAt(i);
                 if (cell == null || cell.Equals(currCell)) continue;
 
                 var collides = cell.FindCollisions(this);
@@ -208,7 +208,7 @@ namespace ACE.Server.Physics.Animation
             if (!ObjectInfo.State.HasFlag(ObjectInfoState.OnWalkable) || SpherePath.CheckWalkables())
                 return true;
 
-            SpherePath.BackupCheckPos = new Position(SpherePath.CheckPos);
+            SpherePath.BackupCheckPos.CopyFrom(SpherePath.CheckPos);
             SpherePath.BackupCell = SpherePath.CheckCell;
 
             var stepHeight = ObjectInfo.StepDownHeight;
@@ -689,7 +689,138 @@ namespace ACE.Server.Physics.Animation
         /// <returns></returns>
         public static Transition MakeTransition()
         {
+            var pool = transitionPool;
+
+            if (pool != null && pool.Count > 0)
+                return pool.Pop();
+
             return new Transition();
+        }
+
+        [ThreadStatic]
+        private static Stack<Transition> transitionPool;
+
+        private const int MaxPooledTransitionsPerThread = 4;
+
+        /// <summary>
+        /// Returns a transition to the calling thread's pool.
+        /// Only the scope that called MakeTransition may release it, after its last read of the transition.
+        /// Transitions may nest on one thread (collision handlers run game code), which is why the pool is a stack.
+        /// </summary>
+        public static void Release(Transition transition)
+        {
+            if (transition == null)
+                return;
+
+            var pool = transitionPool ??= new Stack<Transition>();
+
+            if (pool.Count >= MaxPooledTransitionsPerThread)
+                return;
+
+            transition.Reset();
+            pool.Push(transition);
+        }
+
+        /// <summary>
+        /// Returns every field of this transition and its parts to the state of new Transition(),
+        /// and drops all references to objects and cells, so a pooled transition keeps nothing alive.
+        /// </summary>
+        private void Reset()
+        {
+            var oi = ObjectInfo;
+            oi.Object = null;
+            oi.State = 0;
+            oi.Scale = 0;
+            oi.StepUpHeight = 0;
+            oi.StepDownHeight = 0;
+            oi.Ethereal = false;
+            oi.StepDown = false;
+            oi.TargetID = 0;
+
+            var ci = CollisionInfo;
+            ci.LastKnownContactPlaneValid = false;
+            ci.LastKnownContactPlane = default;
+            ci.LastKnownContactPlaneIsWater = false;
+            ci.ContactPlaneValid = false;
+            ci.ContactPlane = default;
+            ci.ContactPlaneCellID = 0;
+            ci.LastKnownContactPlaneCellID = 0;
+            ci.ContactPlaneIsWater = false;
+            ci.SlidingNormalValid = false;
+            ci.SlidingNormal = default;
+            ci.CollisionNormalValid = false;
+            ci.CollisionNormal = default;
+            ci.AdjustOffset = default;
+            ci.NumCollideObject = 0;
+            ci.CollideObject.Clear();
+            ci.LastCollidedObject = null;
+            ci.CollidedWithEnvironment = false;
+            ci.FramesStationaryFall = 0;
+            ci.VerifiedRestrictions = false;
+
+            var ca = CellArray;
+            ca.AddedOutside = false;
+            ca.LoadCells = false;
+            ca.Cells.Clear();
+            ca.NumCells = 0;
+
+            var sp = SpherePath;
+            sp.NumSphere = 0;
+            sp.ReleaseSpheres();
+            sp.LocalLowPoint = default;
+            sp.GlobalLowPoint = default;
+            sp.LocalSpaceLowPoint = default;
+            ResetPosition(sp.LocalSpacePos);
+            sp.LocalSpaceZ = default;
+            sp.BeginCell = null;
+            sp.BeginPos = null;
+            sp.EndPos = null;
+            sp.CurCell = null;
+            // CurPos can be CheckPos's object (ValidatePlacement sets CurPos = CheckPos). Then it gets its own again.
+            // Otherwise the three are kept: the path only ever copies into them, and nothing outside it keeps one.
+            if (ReferenceEquals(sp.CurPos, sp.CheckPos))
+                sp.CurPos = new Position();
+            else
+                ResetPosition(sp.CurPos);
+            ResetPosition(sp.CheckPos);
+            ResetPosition(sp.BackupCheckPos);
+            sp.GlobalOffset = default;
+            sp.StepUp = false;
+            sp.StepUpNormal = default;
+            sp.Collide = false;
+            sp.CheckCell = null;
+            sp.InsertType = 0;
+            sp.StepDown = false;
+            sp.Backup = 0;
+            sp.BackupCell = null;
+            sp.ObstructionEthereal = false;
+            sp.HitsInteriorCell = false;
+            sp.BuildingCheck = false;
+            sp.WalkableAllowance = 0;
+            sp.WalkInterp = 0;
+            sp.StepDownAmt = 0;
+            sp.WalkableCheckPos.Center = default;
+            sp.WalkableCheckPos.Radius = 0;
+            sp.Walkable = null;
+            sp.CheckWalkable = false;
+            sp.WalkableUp = default;
+            sp.WalkablePos = null;
+            sp.WalkableScale = 0;
+            sp.CellArrayValid = false;
+            sp.NegStepUp = false;
+            sp.NegCollisionNormal = default;
+            sp.NegPolyHit = false;
+            sp.PlacementAllowsSliding = true;
+        }
+
+        /// <summary>
+        /// Returns a position to the state of new Position()
+        /// </summary>
+        private static void ResetPosition(Position position)
+        {
+            position.ObjCellID = 0;
+            position.Frame.Origin = Vector3.Zero;
+            position.Frame.Orientation = Quaternion.Identity;
         }
 
         public TransitionState PlacementInsert()
@@ -761,7 +892,7 @@ namespace ACE.Server.Physics.Animation
 
             SpherePath.WalkableAllowance = zLandingValue;
             SpherePath.BackupCell = SpherePath.CheckCell;
-            SpherePath.BackupCheckPos = new Position(SpherePath.CheckPos);
+            SpherePath.BackupCheckPos.CopyFrom(SpherePath.CheckPos);
 
             var stepDown = StepDown(stepDownHeight, zLandingValue);
 
@@ -1081,7 +1212,10 @@ namespace ACE.Server.Physics.Animation
 
         public void SetCurrentCheckPos()
         {
-            SpherePath.CurPos = new Position(SpherePath.CheckPos);
+            if (ReferenceEquals(SpherePath.CurPos, SpherePath.CheckPos))
+                SpherePath.CurPos = new Position(SpherePath.CheckPos);
+            else
+                SpherePath.CurPos.CopyFrom(SpherePath.CheckPos);
             SpherePath.CurCell = SpherePath.CheckCell;
             SpherePath.CacheGlobalCurrCenter();
 

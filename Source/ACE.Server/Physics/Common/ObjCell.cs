@@ -1,21 +1,21 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Numerics;
 using System.Threading;
 
+using Microsoft.Extensions.Logging;
+
+using ACE.Common.Logging;
 using ACE.Entity.Enum;
 using ACE.Server.Physics.Animation;
 using ACE.Server.Physics.Combat;
 using ACE.Server.Physics.Managers;
 
-using log4net;
-
 namespace ACE.Server.Physics.Common
 {
     public class ObjCell: PartCell, IEquatable<ObjCell>
     {
-        private static readonly ILog log = LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
+        private static readonly ILogger log = LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
 
         public uint ID;
         public LandDefs.WaterType WaterType;
@@ -353,7 +353,7 @@ namespace ACE.Server.Physics.Common
             {
                 for (var i = 0; i < cellArray.Cells.Count; i++)
                 {
-                    var cell = cellArray.Cells.Values.ElementAt(i);
+                    var cell = cellArray.GetCellAt(i);
                     if (cell == null) continue;
 
                     cell.find_transit_cells(position, numSphere, sphere, cellArray, path);
@@ -386,8 +386,10 @@ namespace ACE.Server.Physics.Common
             }
             if (!cellArray.LoadCells && (position.ObjCellID & 0xFFFF) >= 0x100)
             {
-                var cells = cellArray.Cells.Values.ToList();
-                foreach (var cell in cells)
+                // remove_cell changes the collection this loop walks, so the cells to take out wait until it is done
+                List<ObjCell> hiddenCells = null;
+
+                foreach (var cell in cellArray.Cells.Values)
                 {
                     if (cell == null) continue;
 
@@ -408,6 +410,15 @@ namespace ACE.Server.Physics.Common
                         }
                     }
                     if (!found)
+                    {
+                        hiddenCells ??= new List<ObjCell>();
+                        hiddenCells.Add(cell);
+                    }
+                }
+
+                if (hiddenCells != null)
+                {
+                    foreach (var cell in hiddenCells)
                         cellArray.remove_cell(cell);
                 }
             }

@@ -3,19 +3,22 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading.Tasks;
+using System.Threading;
 
-using log4net;
+using Microsoft.Extensions.Logging;
 
+using ACE.Common.Logging;
 using ACE.Server.Network.Managers;
 
 namespace ACE.Server.Network
 {
-    // Reference: https://learn.microsoft.com/en-us/dotnet/api/system.net.sockets.socket.beginreceivefrom?view=net-7.0
+    // Each listener receives on a thread of its own, blocked in ReceiveFrom.
+    // An asynchronous receive (BeginReceiveFrom, ReceiveFromAsync) costs more CPU for each packet received,
+    // and on Linux it also makes every SendTo on the same socket several times more expensive while it is pending.
     public class ConnectionListener
     {
-        private static readonly ILog log = LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
-        private static readonly ILog packetLog = LogManager.GetLogger(System.Reflection.Assembly.GetEntryAssembly(), "Packets");
+        private static readonly ILogger log = LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
+        private static readonly ILogger packetLog = LogManager.GetLogger("Packets");
 
         public Socket Socket { get; private set; }
 
@@ -27,9 +30,11 @@ namespace ACE.Server.Network
 
         private readonly IPAddress listeningHost;
 
+        private volatile bool isShutdown;
+
         public ConnectionListener(IPAddress host, uint port)
         {
-            log.DebugFormat("ConnectionListener ctor, host {0} port {1}", host, port);
+            log.LogDebug("ConnectionListener ctor, host {Host} port {Port}", host, port);
 
             listeningHost = host;
             listeningPort = port;
@@ -37,7 +42,7 @@ namespace ACE.Server.Network
 
         public void Start()
         {
-            log.DebugFormat("Starting ConnectionListener, host {0} port {1}", listeningHost, listeningPort);
+            log.LogDebug("Starting ConnectionListener, host {ListeningHost} port {ListeningPort}", listeningHost, listeningPort);
 
             try
             {
@@ -54,93 +59,102 @@ namespace ACE.Server.Network
                 //}
 
                 Socket.Bind(ListenerEndpoint);
-                Listen();
+
+                var thread = new Thread(Listen);
+                thread.Name = $"Connection Listener {listeningPort}";
+                thread.IsBackground = true;
+                thread.Start();
             }
             catch (Exception exception)
             {
-                log.FatalFormat("Network Socket has thrown: {0}", exception.Message);
+                log.LogCritical("Network Socket has thrown: {Message}", exception.Message);
             }
         }
 
         public void Shutdown()
         {
-            log.DebugFormat("Shutting down ConnectionListener, host {0} port {1}", listeningHost, listeningPort);
+            log.LogDebug("Shutting down ConnectionListener, host {ListeningHost} port {ListeningPort}", listeningHost, listeningPort);
 
+            isShutdown = true;
+
+            // Closing the socket ends the ReceiveFrom that the listener's thread is blocked in
             if (Socket != null && Socket.IsBound)
                 Socket.Close();
         }
 
         private void Listen()
         {
-            try
+            var clientAddress = new SocketAddress(Socket.AddressFamily);
+
+            while (!isShutdown)
             {
-                EndPoint clientEndPoint = new IPEndPoint(listeningHost, 0);
-                Socket.BeginReceiveFrom(buffer, 0, buffer.Length, SocketFlags.None, ref clientEndPoint, OnDataReceive, Socket);
-            }
-            catch (SocketException socketException)
-            {
-                log.DebugFormat("ConnectionListener({2}, {3}).Listen() has thrown {0}: {1}", socketException.SocketErrorCode, socketException.Message, listeningHost, listeningPort);
-                Listen();
-            }
-            catch (Exception exception)
-            {
-                log.FatalFormat("ConnectionListener({1}, {2}).Listen() has thrown: {0}", exception.Message, listeningHost, listeningPort);
-            }
-        }
-
-        private void OnDataReceive(IAsyncResult result)
-        {
-            EndPoint clientEndPoint = null;
-
-            try
-            {
-                clientEndPoint = new IPEndPoint(listeningHost, 0);
-                int dataSize = Socket.EndReceiveFrom(result, ref clientEndPoint);
-
-                IPEndPoint ipEndpoint = (IPEndPoint)clientEndPoint;
-
-                // TO-DO: generate ban entries here based on packet rates of endPoint, IP Address, and IP Address Range
-
-                if (packetLog.IsDebugEnabled)
+                try
                 {
-                    byte[] data = new byte[dataSize];
-                    Buffer.BlockCopy(buffer, 0, data, 0, dataSize);
+                    int dataSize = Socket.ReceiveFrom(buffer, SocketFlags.None, clientAddress);
 
-                    StringBuilder sb = new StringBuilder();
-                    sb.AppendLine($"Received Packet (Len: {data.Length}) [{ipEndpoint.Address}:{ipEndpoint.Port}=>{ListenerEndpoint.Address}:{ListenerEndpoint.Port}]");
-                    sb.AppendLine(data.BuildPacketString());
-                    packetLog.DebugFormat("{0}", sb);
+                    OnDataReceive(dataSize, (IPEndPoint)ListenerEndpoint.Create(clientAddress));
                 }
-
-                var packet = new ClientPacket();
-
-                if (packet.Unpack(buffer, dataSize))
-                    NetworkManager.ProcessPacket(this, packet, ipEndpoint);
-
-                packet.ReleaseBuffer();
-            }
-            catch (SocketException socketException)
-            {
-                // If we get "Connection has been forcibly closed..." error, just eat the exception and continue on
-                // This gets sent when the remote host terminates the connection (on UDP? interesting...)
-                // TODO: There might be more, should keep an eye out. Logged message will help here.
-                if (socketException.SocketErrorCode == SocketError.MessageSize ||
-                    socketException.SocketErrorCode == SocketError.NetworkReset ||
-                    socketException.SocketErrorCode == SocketError.ConnectionReset)
+                catch (Exception) when (isShutdown)
                 {
-                    log.DebugFormat("ConnectionListener({3}, {4}).OnDataReceieve() has thrown {0}: {1} from client {2}", socketException.SocketErrorCode, socketException.Message, clientEndPoint != null ? clientEndPoint.ToString() : "Unknown", listeningHost, listeningPort);
+                    // Shutdown() closed the socket
                 }
-                else
+                catch (SocketException socketException)
                 {
-                    log.FatalFormat("ConnectionListener({3}, {4}).OnDataReceieve() has thrown {0}: {1} from client {2}", socketException.SocketErrorCode, socketException.Message, clientEndPoint != null ? clientEndPoint.ToString() : "Unknown", listeningHost, listeningPort);
+                    // If we get "Connection has been forcibly closed..." error, just eat the exception and continue on
+                    // This gets sent when the remote host terminates the connection (on UDP? interesting...)
+                    // TODO: There might be more, should keep an eye out. Logged message will help here.
+                    if (socketException.SocketErrorCode == SocketError.MessageSize ||
+                        socketException.SocketErrorCode == SocketError.NetworkReset ||
+                        socketException.SocketErrorCode == SocketError.ConnectionReset)
+                    {
+                        log.LogDebug("ConnectionListener({ListeningHost}, {ListeningPort}).Listen() has thrown {SocketErrorCode}: {Message}", listeningHost, listeningPort, socketException.SocketErrorCode, socketException.Message);
+                    }
+                    else
+                    {
+                        log.LogCritical("ConnectionListener({ListeningHost}, {ListeningPort}).Listen() has thrown {SocketErrorCode}: {Message}", listeningHost, listeningPort, socketException.SocketErrorCode, socketException.Message);
+                        return;
+                    }
+                }
+                catch (Exception exception)
+                {
+                    log.LogCritical("ConnectionListener({ListeningHost}, {ListeningPort}).Listen() has thrown: {Message}", listeningHost, listeningPort, exception.Message);
                     return;
                 }
             }
+        }
 
-            if (result.CompletedSynchronously)
-                Task.Run(() => Listen());
-            else
-                Listen();
+        private void OnDataReceive(int dataSize, IPEndPoint ipEndpoint)
+        {
+            // TO-DO: generate ban entries here based on packet rates of endPoint, IP Address, and IP Address Range
+
+            if (packetLog.IsEnabled(LogLevel.Debug))
+            {
+                byte[] data = new byte[dataSize];
+                Buffer.BlockCopy(buffer, 0, data, 0, dataSize);
+
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine($"Received Packet (Len: {data.Length}) [{ipEndpoint.Address}:{ipEndpoint.Port}=>{ListenerEndpoint.Address}:{ListenerEndpoint.Port}]");
+                sb.AppendLine(data.BuildPacketString());
+                packetLog.LogDebug("{Sb}", sb);
+            }
+
+            var packet = new ClientPacket();
+
+            if (packet.Unpack(buffer, dataSize))
+            {
+                try
+                {
+                    NetworkManager.ProcessPacket(this, packet, ipEndpoint);
+                }
+                catch (Exception ex)
+                {
+                    // One packet that fails must not end the listener.
+                    // Left to propagate, the exception is caught in Listen() and nothing is received on this port again.
+                    log.LogError(ex, "ConnectionListener({ListeningHost}, {ListeningPort}) failed to process a packet from client {ClientEndPoint}", listeningHost, listeningPort, ipEndpoint);
+                }
+            }
+
+            packet.ReleaseBuffer();
         }
     }
 }

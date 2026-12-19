@@ -9,11 +9,11 @@ using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
-
-using log4net;
+using Microsoft.Extensions.Logging;
 
 using ACE.Common;
 using ACE.Common.Extensions;
+using ACE.Common.Logging;
 using ACE.Database.Entity;
 using ACE.Database.Models.Shard;
 using ACE.Entity.Enum;
@@ -23,7 +23,7 @@ namespace ACE.Database
 {
     public class ShardDatabase
     {
-        private static readonly ILog log = LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
+        private static readonly ILogger log = LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
 
         public bool Exists(bool retryUntilFound)
         {
@@ -35,12 +35,12 @@ namespace ACE.Database
                 {
                     if (((RelationalDatabaseCreator)context.Database.GetService<IDatabaseCreator>()).Exists())
                     {
-                        log.InfoFormat("[DATABASE] Successfully connected to {0} database on {1}:{2}.", config.Database, config.Host, config.Port);
+                        log.LogInformation("[DATABASE] Successfully connected to {Database} database on {Host}:{Port}.", config.Database, config.Host, config.Port);
                         return true;
                     }
                 }
 
-                log.Error($"[DATABASE] Attempting to reconnect to {config.Database} database on {config.Host}:{config.Port} in 5 seconds...");
+                log.LogError("[DATABASE] Attempting to reconnect to {Database} database on {Host}:{Port} in 5 seconds...", config.Database, config.Host, config.Port);
 
                 if (retryUntilFound)
                     Thread.Sleep(5000);
@@ -230,8 +230,13 @@ namespace ACE.Database
             if (biota == null)
                 return null;
 
-            PopulatedCollectionFlags populatedCollectionFlags = (PopulatedCollectionFlags)biota.PopulatedCollectionFlags;
+            LoadPopulatedCollections(context, biota, (PopulatedCollectionFlags)biota.PopulatedCollectionFlags);
 
+            return biota;
+        }
+
+        private static void LoadPopulatedCollections(ShardDbContext context, Biota biota, PopulatedCollectionFlags populatedCollectionFlags)
+        {
             if (populatedCollectionFlags.HasFlag(PopulatedCollectionFlags.BiotaPropertiesAnimPart)) biota.BiotaPropertiesAnimPart = context.BiotaPropertiesAnimPart.Where(r => r.ObjectId == biota.Id).ToList();
             if (populatedCollectionFlags.HasFlag(PopulatedCollectionFlags.BiotaPropertiesAttribute)) biota.BiotaPropertiesAttribute = context.BiotaPropertiesAttribute.Where(r => r.ObjectId == biota.Id).ToList();
             if (populatedCollectionFlags.HasFlag(PopulatedCollectionFlags.BiotaPropertiesAttribute2nd)) biota.BiotaPropertiesAttribute2nd = context.BiotaPropertiesAttribute2nd.Where(r => r.ObjectId == biota.Id).ToList();
@@ -257,8 +262,6 @@ namespace ACE.Database
             if (populatedCollectionFlags.HasFlag(PopulatedCollectionFlags.BiotaPropertiesTextureMap)) biota.BiotaPropertiesTextureMap = context.BiotaPropertiesTextureMap.Where(r => r.ObjectId == biota.Id).ToList();
             if (populatedCollectionFlags.HasFlag(PopulatedCollectionFlags.HousePermission)) biota.HousePermission = context.HousePermission.Where(r => r.HouseId == biota.Id).ToList();
             if (populatedCollectionFlags.HasFlag(PopulatedCollectionFlags.BiotaPropertiesAllegiance)) biota.BiotaPropertiesAllegiance = context.BiotaPropertiesAllegiance.Where(r => r.AllegianceId == biota.Id).ToList();
-
-            return biota;
         }
 
         public virtual Biota GetBiota(uint id, bool doNotAddToCache = false)
@@ -320,7 +323,7 @@ namespace ACE.Database
                 context.SaveChanges();
 
                 if (firstException != null)
-                    log.InfoFormat("[DATABASE] DoSaveBiota 0x{0:X8}:{1} retry succeeded after initial exception of: {2}", biota.Id, biota.GetProperty(PropertyString.Name), firstException.GetFullMessage());
+                    log.LogInformation("[DATABASE] DoSaveBiota 0x{Id:X8}:{Property} retry succeeded after initial exception of: {FullMessage}", biota.Id, biota.GetProperty(PropertyString.Name), firstException.GetFullMessage());
 
                 return true;
             }
@@ -333,8 +336,8 @@ namespace ACE.Database
                 }
 
                 // Character name might be in use or some other fault
-                log.Error($"[DATABASE] DoSaveBiota 0x{biota.Id:X8}:{biota.GetProperty(PropertyString.Name)} failed first attempt with exception: {firstException.GetFullMessage()}");
-                log.Error($"[DATABASE] DoSaveBiota 0x{biota.Id:X8}:{biota.GetProperty(PropertyString.Name)} failed second attempt with exception: {ex.GetFullMessage()}");
+                log.LogError("[DATABASE] DoSaveBiota 0x{Id:X8}:{Property} failed first attempt with exception: {FullMessage}", biota.Id, biota.GetProperty(PropertyString.Name), firstException.GetFullMessage());
+                log.LogError("[DATABASE] DoSaveBiota 0x{Id:X8}:{Property} failed second attempt with exception: {FullMessage}", biota.Id, biota.GetProperty(PropertyString.Name), ex.GetFullMessage());
                 return false;
             }
         }
@@ -402,7 +405,7 @@ namespace ACE.Database
                     context.SaveChanges();
 
                     if (firstException != null)
-                        log.InfoFormat("[DATABASE] RemoveBiota 0x{0:X8} retry succeeded after initial exception of: {1}", id, firstException.GetFullMessage());
+                        log.LogInformation("[DATABASE] RemoveBiota 0x{Id:X8} retry succeeded after initial exception of: {FullMessage}", id, firstException.GetFullMessage());
 
                     return true;
                 }
@@ -415,8 +418,8 @@ namespace ACE.Database
                     }
 
                     // Character name might be in use or some other fault
-                    log.Error($"[DATABASE] RemoveBiota 0x{id:X8} failed first attempt with exception: {firstException.GetFullMessage()}");
-                    log.Error($"[DATABASE] RemoveBiota 0x{id:X8} failed second attempt with exception: {ex.GetFullMessage()}");
+                    log.LogError("[DATABASE] RemoveBiota 0x{Id:X8} failed first attempt with exception: {FullMessage}", id, firstException.GetFullMessage());
+                    log.LogError("[DATABASE] RemoveBiota 0x{Id:X8} failed second attempt with exception: {FullMessage}", id, ex.GetFullMessage());
                     return false;
                 }
             }
@@ -680,7 +683,7 @@ namespace ACE.Database
                         cachedContext.SaveChanges();
 
                         if (firstException != null)
-                            log.InfoFormat("[DATABASE] SaveCharacter-1 0x{0:X8}:{1} retry succeeded after initial exception of: {2}", character.Id, character.Name, firstException.GetFullMessage());
+                            log.LogInformation("[DATABASE] SaveCharacter-1 0x{Id:X8}:{Name} retry succeeded after initial exception of: {FullMessage}", character.Id, character.Name, firstException.GetFullMessage());
 
                         return true;
                     }
@@ -693,8 +696,8 @@ namespace ACE.Database
                         }
 
                         // Character name might be in use or some other fault
-                        log.Error($"[DATABASE] SaveCharacter-1 0x{character.Id:X8}:{character.Name} failed first attempt with exception: {firstException.GetFullMessage()}");
-                        log.Error($"[DATABASE] SaveCharacter-1 0x{character.Id:X8}:{character.Name} failed second attempt with exception: {ex.GetFullMessage()}");
+                        log.LogError("[DATABASE] SaveCharacter-1 0x{Id:X8}:{Name} failed first attempt with exception: {FullMessage}", character.Id, character.Name, firstException.GetFullMessage());
+                        log.LogError("[DATABASE] SaveCharacter-1 0x{Id:X8}:{Name} failed second attempt with exception: {FullMessage}", character.Id, character.Name, ex.GetFullMessage());
                         return false;
                     }
                 }
@@ -721,7 +724,7 @@ namespace ACE.Database
                     context.SaveChanges();
 
                     if (firstException != null)
-                        log.InfoFormat("[DATABASE] SaveCharacter-2 0x{0:X8}:{1} retry succeeded after initial exception of: {2}", character.Id, character.Name, firstException.GetFullMessage());
+                        log.LogInformation("[DATABASE] SaveCharacter-2 0x{Id:X8}:{Name} retry succeeded after initial exception of: {FullMessage}", character.Id, character.Name, firstException.GetFullMessage());
 
                     return true;
                 }
@@ -734,8 +737,8 @@ namespace ACE.Database
                     }
 
                     // Character name might be in use or some other fault
-                    log.Error($"[DATABASE] SaveCharacter-2 0x{character.Id:X8}:{character.Name} failed first attempt with exception: {firstException.GetFullMessage()}");
-                    log.Error($"[DATABASE] SaveCharacter-2 0x{character.Id:X8}:{character.Name} failed second attempt with exception: {ex.GetFullMessage()}");
+                    log.LogError("[DATABASE] SaveCharacter-2 0x{Id:X8}:{Name} failed first attempt with exception: {FullMessage}", character.Id, character.Name, firstException.GetFullMessage());
+                    log.LogError("[DATABASE] SaveCharacter-2 0x{Id:X8}:{Name} failed second attempt with exception: {FullMessage}", character.Id, character.Name, ex.GetFullMessage());
                     return false;
                 }
             }
@@ -762,7 +765,9 @@ namespace ACE.Database
 
 
         /// <summary>
-        /// This will get all player biotas that are backed by characters that are not deleted.
+        /// This will get all player biotas that are backed by characters that are not deleted.<para />
+        /// They come without their spell books (SpellBookNotLoaded). A spell book can hold thousands of spells, and only a character that logs in needs it.
+        /// GetPlayerSpellBook reads it then.
         /// </summary>
         public List<ACE.Entity.Models.Biota> GetAllPlayerBiotasInParallel()
         {
@@ -777,20 +782,50 @@ namespace ACE.Database
 
                 Parallel.ForEach(results, result =>
                 {
-                    var biota = GetBiota(result.Id, true);
-
-                    if (biota != null)
+                    // This biota is never added to the cache: it has no spell rows.
+                    using (var biotaContext = new ShardDbContext())
                     {
-                        var convertedBiota = ACE.Database.Adapter.BiotaConverter.ConvertToEntityBiota(biota);
+                        var biota = biotaContext.Biota
+                            .FirstOrDefault(r => r.Id == result.Id);
 
-                        biotas.Add(convertedBiota);
+                        if (biota != null)
+                        {
+                            var populatedCollectionFlags = (PopulatedCollectionFlags)biota.PopulatedCollectionFlags;
+
+                            LoadPopulatedCollections(biotaContext, biota, populatedCollectionFlags & ~PopulatedCollectionFlags.BiotaPropertiesSpellBook);
+
+                            var convertedBiota = ACE.Database.Adapter.BiotaConverter.ConvertToEntityBiota(biota);
+
+                            convertedBiota.SpellBookNotLoaded = populatedCollectionFlags.HasFlag(PopulatedCollectionFlags.BiotaPropertiesSpellBook);
+
+                            biotas.Add(convertedBiota);
+                        }
+                        else
+                            log.LogError("ShardDatabase.GetAllPlayerBiotasInParallel() - couldn't find biota for character 0x{Id:X8}", result.Id);
                     }
-                    else
-                        log.Error($"ShardDatabase.GetAllPlayerBiotasInParallel() - couldn't find biota for character 0x{result.Id:X8}");
                 });
             }
 
             return biotas.ToList();
+        }
+
+        /// <summary>
+        /// The spell book of a character whose biota came from GetAllPlayerBiotasInParallel. Null if it has no spells.
+        /// </summary>
+        public IDictionary<int, float> GetPlayerSpellBook(uint id)
+        {
+            using (var context = new ShardDbContext())
+            {
+                var spells = context.BiotaPropertiesSpellBook
+                    .AsNoTracking()
+                    .Where(r => r.ObjectId == id)
+                    .ToList();
+
+                // ConvertToEntityBiota makes the book, so that it is the one a full load gives.
+                var biota = new Biota { Id = id, BiotaPropertiesSpellBook = spells };
+
+                return ACE.Database.Adapter.BiotaConverter.ConvertToEntityBiota(biota).PropertiesSpellBook;
+            }
         }
 
         public uint? GetAllegianceID(uint monarchID)
@@ -822,7 +857,7 @@ namespace ACE.Database
                         cachedContext.SaveChanges();
 
                         if (firstException != null)
-                            log.InfoFormat("[DATABASE] RenameCharacter 0x{0:X8}:{1} retry succeeded after initial exception of: {2}", character.Id, character.Name, firstException.GetFullMessage());
+                            log.LogInformation("[DATABASE] RenameCharacter 0x{Id:X8}:{Name} retry succeeded after initial exception of: {FullMessage}", character.Id, character.Name, firstException.GetFullMessage());
 
                         return true;
                     }
@@ -835,8 +870,8 @@ namespace ACE.Database
                         }
 
                         // Character name might be in use or some other fault
-                        log.Error($"[DATABASE] RenameCharacter 0x{character.Id:X8}:{character.Name} failed first attempt with exception: {firstException.GetFullMessage()}");
-                        log.Error($"[DATABASE] RenameCharacter 0x{character.Id:X8}:{character.Name} failed second attempt with exception: {ex.GetFullMessage()}");
+                        log.LogError("[DATABASE] RenameCharacter 0x{Id:X8}:{Name} failed first attempt with exception: {FullMessage}", character.Id, character.Name, firstException.GetFullMessage());
+                        log.LogError("[DATABASE] RenameCharacter 0x{Id:X8}:{Name} failed second attempt with exception: {FullMessage}", character.Id, character.Name, ex.GetFullMessage());
                         return false;
                     }
                 }
@@ -865,7 +900,7 @@ namespace ACE.Database
                     context.SaveChanges();
 
                     if (firstException != null)
-                        log.InfoFormat("[DATABASE] RenameCharacter 0x{0:X8}:{1} retry succeeded after initial exception of: {2}", character.Id, character.Name, firstException.GetFullMessage());
+                        log.LogInformation("[DATABASE] RenameCharacter 0x{Id:X8}:{Name} retry succeeded after initial exception of: {FullMessage}", character.Id, character.Name, firstException.GetFullMessage());
 
                     return true;
                 }
@@ -878,8 +913,8 @@ namespace ACE.Database
                     }
 
                     // Character name might be in use or some other fault
-                    log.Error($"[DATABASE] RenameCharacter 0x{character.Id:X8}:{character.Name} failed first attempt with exception: {firstException.GetFullMessage()}");
-                    log.Error($"[DATABASE] RenameCharacter 0x{character.Id:X8}:{character.Name} failed second attempt with exception: {ex.GetFullMessage()}");
+                    log.LogError("[DATABASE] RenameCharacter 0x{Id:X8}:{Name} failed first attempt with exception: {FullMessage}", character.Id, character.Name, firstException.GetFullMessage());
+                    log.LogError("[DATABASE] RenameCharacter 0x{Id:X8}:{Name} failed second attempt with exception: {FullMessage}", character.Id, character.Name, ex.GetFullMessage());
                     return false;
                 }
             }

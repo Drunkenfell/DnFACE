@@ -5,12 +5,17 @@ WORKDIR /Source
 # copy csproj and restore as distinct layers
 COPY ./Source/*.sln ./
 COPY ./Source/ACE.Adapter/*.csproj ./ACE.Adapter/
+COPY ./Source/ACE.Adapter.Tests/*.csproj ./ACE.Adapter.Tests/
 COPY ./Source/ACE.Common/*.csproj ./ACE.Common/
 COPY ./Source/ACE.Database/*.csproj ./ACE.Database/
 COPY ./Source/ACE.Database.Tests/*.csproj ./ACE.Database.Tests/
 COPY ./Source/ACE.DatLoader/*.csproj ./ACE.DatLoader/
 COPY ./Source/ACE.DatLoader.Tests/*.csproj ./ACE.DatLoader.Tests/
 COPY ./Source/ACE.Entity/*.csproj ./ACE.Entity/
+COPY ./Source/ACE.Networking/*.csproj ./ACE.Networking/
+COPY ./Source/ACE.Networking.Tests/*.csproj ./ACE.Networking.Tests/
+COPY ./Source/ACE.Physics/*.csproj ./ACE.Physics/
+COPY ./Source/ACE.Physics.Tests/*.csproj ./ACE.Physics.Tests/
 COPY ./Source/ACE.Server/*.csproj ./ACE.Server/
 COPY ./Source/ACE.Server.Tests/*.csproj ./ACE.Server.Tests/
 

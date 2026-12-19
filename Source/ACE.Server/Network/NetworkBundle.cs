@@ -12,6 +12,8 @@ namespace ACE.Server.Network
 
         public bool HasMoreMessages => messages.Count > 0;
 
+        public int MessageCount => messages.Count;
+
         private Queue<GameMessage> messages = new Queue<GameMessage>();
 
         private float clientTime = -1f;
@@ -24,6 +26,12 @@ namespace ACE.Server.Network
                 propChanged = true;
             }
         }
+
+        /// <summary>
+        /// When the EchoRequest that set ClientTime arrived, as a Stopwatch timestamp.<para />
+        /// The EchoResponse reports how long the request was held before the reply went out.
+        /// </summary>
+        public long ClientTimeReceived { get; set; }
 
         private bool timeSync;
         public bool TimeSync
@@ -53,13 +61,29 @@ namespace ACE.Server.Network
 
         public void Enqueue(GameMessage message)
         {
-            CurrentSize += (int)message.Data.Length;
+            CurrentSize += message.DataLength;
             messages.Enqueue(message);
         }
 
         public GameMessage Dequeue()
         {
             return messages.Dequeue();
+        }
+
+        /// <summary>
+        /// Makes the bundle as a new one is, so that it can be used again
+        /// </summary>
+        public void Reset()
+        {
+            messages.Clear();
+
+            propChanged = false;
+            clientTime = -1f;
+            ClientTimeReceived = 0;
+            timeSync = false;
+            ackSeq = false;
+            EncryptedChecksum = false;
+            CurrentSize = 0;
         }
     }
 }

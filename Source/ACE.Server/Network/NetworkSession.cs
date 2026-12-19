@@ -1,13 +1,19 @@
 using System;
-using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+
+using Microsoft.Extensions.Logging;
 
 using ACE.Common.Cryptography;
+using ACE.Common.Logging;
 using ACE.Entity.Enum;
 using ACE.Server.Entity;
 using ACE.Server.Entity.Actions;
@@ -18,14 +24,12 @@ using ACE.Server.Network.Handlers;
 using ACE.Server.Network.Managers;
 using ACE.Server.Network.Packets;
 
-using log4net;
-
 namespace ACE.Server.Network
 {
     public class NetworkSession
     {
-        private static readonly ILog log = LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
-        private static readonly ILog packetLog = LogManager.GetLogger(System.Reflection.Assembly.GetEntryAssembly(), "Packets");
+        private static readonly ILogger log = LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
+        private static readonly ILogger packetLog = LogManager.GetLogger("Packets");
 
         private const int minimumTimeBetweenBundles = 5; // 5ms
         private const int timeBetweenTimeSync = 20000; // 20s
@@ -38,9 +42,28 @@ namespace ACE.Server.Network
         private readonly Object[] currentBundleLocks = new Object[(int)GameMessageGroup.QueueMax];
         private readonly NetworkBundle[] currentBundles = new NetworkBundle[(int)GameMessageGroup.QueueMax];
 
+        /// <summary>
+        /// For each group, a bundle that was sent and emptied, for Update to swap in next. It is read and written under the group's lock.
+        /// </summary>
+        private readonly NetworkBundle[] spareBundles = new NetworkBundle[(int)GameMessageGroup.QueueMax];
+
+        /// <summary>
+        /// A bundle that held more messages than this is not kept as a spare: its queue would keep the room for them.
+        /// </summary>
+        private const int maxMessagesOfSpareBundle = 32;
+
         private ConcurrentDictionary<uint, ClientPacket> outOfOrderPackets = new ConcurrentDictionary<uint, ClientPacket>();
         private ConcurrentDictionary<uint, MessageBuffer> partialFragments = new ConcurrentDictionary<uint, MessageBuffer>();
         private ConcurrentDictionary<uint, ClientMessage> outOfOrderFragments = new ConcurrentDictionary<uint, ClientMessage>();
+
+        /// <summary>
+        /// The most fragments a session holds for messages it cannot handle yet: split messages with fragments still to come, and complete messages that wait for an earlier one.<para />
+        /// A client with a backlog sends its oldest message first and the others newest first, so the whole backlog waits here until its last packet arrives.
+        /// The largest in the retail captures is 2,257 messages, requests for dat files.
+        /// </summary>
+        private const int MaxHeldFragments = 16384;
+
+        private int heldFragments;
 
         private DateTime nextSend = DateTime.UtcNow;
 
@@ -62,7 +85,7 @@ namespace ACE.Server.Network
         /// ConnectionListener.OnDataReceieve()->Session.HandlePacket()->This.HandlePacket(packet), This path can come from any client or other thinkable object.<para />
         /// WorldManager.UpdateWorld()->Session.Update(lastTick)->This.Update(lastTick)
         /// </summary>
-        private readonly ConcurrentDictionary<uint /*seq*/, ServerPacket> cachedPackets = new ConcurrentDictionary<uint /*seq*/, ServerPacket>();
+        private readonly ConcurrentDictionary<uint /*seq*/, WirePacket> cachedPackets = new ConcurrentDictionary<uint /*seq*/, WirePacket>();
 
         private static readonly TimeSpan cachedPacketPruneInterval = TimeSpan.FromSeconds(5);
         private DateTime lastCachedPacketPruneTime;
@@ -78,7 +101,20 @@ namespace ACE.Server.Network
         /// [ConnectionListener Thread + 1] WorldManager.ProcessPacket()->Session.ProcessPacket()->NetworkSession.ProcessPacket()-> ... AuthenticationHandler<para />
         /// [World Manager Thread] WorldManager.UpdateWorld()->Session.Update(lastTick)->This.Update(lastTick)<para />
         /// </summary>
-        private readonly ConcurrentQueue<ServerPacket> packetQueue = new ConcurrentQueue<ServerPacket>();
+        private readonly ConcurrentQueue<WirePacket> packetQueue = new ConcurrentQueue<WirePacket>();
+
+        /// <summary>
+        /// The ConnectRequest that answered the client's LoginRequest. It is kept so that it can be sent again.
+        /// </summary>
+        private WirePacket connectRequest;
+        private bool connectRequestSent;
+        private volatile bool resendConnectRequest;
+
+        /// <summary>
+        /// True once this session has taken a LoginRequest.<para />
+        /// The client repeats its LoginRequest every 2 seconds until it sees a ConnectRequest, and only the first one starts a login.
+        /// </summary>
+        public bool LoginRequestReceived { get; private set; }
 
         public readonly SessionConnectionData ConnectionData = new SessionConnectionData();
 
@@ -127,8 +163,8 @@ namespace ACE.Server.Network
                 {
                     var currentBundle = currentBundles[(int) grp];
                     currentBundle.EncryptedChecksum = true;
-                    if (packetLog.IsDebugEnabled)
-                        packetLog.DebugFormat("[{0}] Enqueuing Message {1}", session.LoggingIdentifier, message.Opcode);
+                    if (packetLog.IsEnabled(LogLevel.Debug))
+                        packetLog.LogDebug("[{LoggingIdentifier}] Enqueuing Message {Opcode}", session.LoggingIdentifier, message.Opcode);
                     currentBundle.Enqueue(message);
                 }
             }
@@ -152,8 +188,8 @@ namespace ACE.Server.Network
                 {
                     var currentBundle = currentBundles[(int)grp];
                     currentBundle.EncryptedChecksum = true;
-                    if (packetLog.IsDebugEnabled)
-                        packetLog.DebugFormat("[{0}] Enqueuing Message {1}", session.LoggingIdentifier, message.Opcode);
+                    if (packetLog.IsEnabled(LogLevel.Debug))
+                        packetLog.LogDebug("[{LoggingIdentifier}] Enqueuing Message {Opcode}", session.LoggingIdentifier, message.Opcode);
                     currentBundle.Enqueue(message);
                 }
             }
@@ -171,10 +207,29 @@ namespace ACE.Server.Network
 
             foreach (var packet in packets)
             {
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] Enqueuing Packet {1}", session.LoggingIdentifier, packet.GetHashCode());
-                packetQueue.Enqueue(packet);
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Enqueuing Packet {HashCode}", session.LoggingIdentifier, packet.GetHashCode());
+
+                // From here on the packet is the bytes of its datagram. A change made to the ServerPacket after this call is not sent.
+                var wirePacket = packet.ToWirePacket();
+
+                if (packet is PacketOutboundConnectRequest)
+                    connectRequest = wirePacket;
+
+                packetQueue.Enqueue(wirePacket);
             }
+        }
+
+        /// <summary>
+        /// Sends this session's ConnectRequest again, unchanged, on the next Update.<para />
+        /// This is the answer to a LoginRequest that the client repeats while the session waits for its ConnectResponse.
+        /// </summary>
+        public void ResendConnectRequest()
+        {
+            // The client is still there, so the handshake gets its full time again
+            TimeoutTick = DateTime.UtcNow.AddSeconds(AuthenticationHandler.DefaultAuthTimeout).Ticks;
+
+            resendConnectRequest = true;
         }
 
         /// <summary>
@@ -204,8 +259,8 @@ namespace ACE.Server.Network
                     {
                         if (sendResync && !currentBundle.TimeSync && DateTime.UtcNow > nextResync)
                         {
-                            if (packetLog.IsDebugEnabled)
-                                packetLog.DebugFormat("[{0}] Setting to send TimeSync packet", session.LoggingIdentifier);
+                            if (packetLog.IsEnabled(LogLevel.Debug))
+                                packetLog.LogDebug("[{LoggingIdentifier}] Setting to send TimeSync packet", session.LoggingIdentifier);
                             currentBundle.TimeSync = true;
                             currentBundle.EncryptedChecksum = true;
                             nextResync = DateTime.UtcNow.AddMilliseconds(timeBetweenTimeSync);
@@ -213,30 +268,32 @@ namespace ACE.Server.Network
 
                         if (sendAck && !currentBundle.SendAck && DateTime.UtcNow > nextAck)
                         {
-                            if (packetLog.IsDebugEnabled)
-                                packetLog.DebugFormat("[{0}] Setting to send ACK packet", session.LoggingIdentifier);
+                            if (packetLog.IsEnabled(LogLevel.Debug))
+                                packetLog.LogDebug("[{LoggingIdentifier}] Setting to send ACK packet", session.LoggingIdentifier);
                             currentBundle.SendAck = true;
                             nextAck = DateTime.UtcNow.AddMilliseconds(timeBetweenAck);
                         }
 
                         if (currentBundle.NeedsSending && DateTime.UtcNow >= nextSend)
                         {
-                            if (packetLog.IsDebugEnabled)
-                                packetLog.DebugFormat("[{0}] Swapping bundle", session.LoggingIdentifier);
+                            if (packetLog.IsEnabled(LogLevel.Debug))
+                                packetLog.LogDebug("[{LoggingIdentifier}] Swapping bundle", session.LoggingIdentifier);
                             // Swap out bundle so we can process it
                             bundleToSend = currentBundle;
-                            currentBundles[i] = new NetworkBundle();
+                            currentBundles[i] = spareBundles[i] ?? new NetworkBundle();
+                            spareBundles[i] = null;
                         }
                     }
                     else
                     {
                         if (currentBundle.NeedsSending && DateTime.UtcNow >= nextSend)
                         {
-                            if (packetLog.IsDebugEnabled)
-                                packetLog.DebugFormat("[{0}] Swapping bundle", session.LoggingIdentifier);
+                            if (packetLog.IsEnabled(LogLevel.Debug))
+                                packetLog.LogDebug("[{LoggingIdentifier}] Swapping bundle", session.LoggingIdentifier);
                             // Swap out bundle so we can process it
                             bundleToSend = currentBundle;
-                            currentBundles[i] = new NetworkBundle();
+                            currentBundles[i] = spareBundles[i] ?? new NetworkBundle();
+                            spareBundles[i] = null;
                         }
                     }
                 }
@@ -246,9 +303,30 @@ namespace ACE.Server.Network
                 // and all future writes from other threads will go to the new bundle
                 if (bundleToSend != null)
                 {
+                    var keepAsSpare = bundleToSend.MessageCount <= maxMessagesOfSpareBundle;
+
                     SendBundle(bundleToSend, group);
                     nextSend = DateTime.UtcNow.AddMilliseconds(minimumTimeBetweenBundles);
+
+                    // No other thread has this bundle: EnqueueSend and FlagEcho take the group's bundle under the lock, and since the swap that is another one.
+                    // It is handed back under the lock, because Update can run on a second thread (NetworkManager.SendLoginRequestReject calls it from the receive thread).
+                    if (keepAsSpare)
+                    {
+                        bundleToSend.Reset();
+
+                        lock (currentBundleLock)
+                            spareBundles[i] ??= bundleToSend;
+                    }
                 }
+            }
+
+            if (resendConnectRequest)
+            {
+                resendConnectRequest = false;
+
+                // If the first one has not gone out yet, FlushPackets sends it below and that is enough
+                if (connectRequestSent && session.State == SessionState.AuthConnectResponse)
+                    SendPacketRaw(connectRequest.Data);
             }
 
             FlushPackets();
@@ -261,10 +339,10 @@ namespace ACE.Server.Network
             var currentTime = (ushort)Timers.PortalYearTicks;
 
             // Make sure our comparison still works when ushort wraps every 18.2 hours.
-            var removalList = cachedPackets.Values.Where(x => (currentTime >= x.Header.Time ? currentTime : currentTime + ushort.MaxValue) - x.Header.Time > cachedPacketRetentionTime);
+            var removalList = cachedPackets.Values.Where(x => (currentTime >= x.Time ? currentTime : currentTime + ushort.MaxValue) - x.Time > cachedPacketRetentionTime);
 
             foreach (var packet in removalList)
-                cachedPackets.TryRemove(packet.Header.Sequence, out _);
+                cachedPackets.TryRemove(packet.Sequence, out _);
         }
 
         // This is called from ConnectionListener.OnDataReceieve()->Session.ProcessPacket()->This
@@ -277,8 +355,8 @@ namespace ACE.Server.Network
             if (isReleased) // Session has been removed
                 return;
 
-            if (packetLog.IsDebugEnabled)
-                packetLog.DebugFormat("[{0}] Processing packet {1}", session.LoggingIdentifier, packet.Header.Sequence);
+            if (packetLog.IsEnabled(LogLevel.Debug))
+                packetLog.LogDebug("[{LoggingIdentifier}] Processing packet {Sequence}", session.LoggingIdentifier, packet.Header.Sequence);
             NetworkStatistics.C2S_Packets_Aggregate_Increment();
 
             if (!packet.VerifyCRC(ConnectionData.CryptoClient))
@@ -286,9 +364,8 @@ namespace ACE.Server.Network
                 return;
             }
 
-            // If the client sent a NAK with a cleartext CRC then process it
-            if ((packet.Header.Flags & PacketHeaderFlags.RequestRetransmit) == PacketHeaderFlags.RequestRetransmit
-                && !((packet.Header.Flags & PacketHeaderFlags.EncryptedChecksum) == PacketHeaderFlags.EncryptedChecksum))
+            // If the client sent a NAK then process it, whether the packet has a cleartext or an encrypted CRC
+            if (packet.Header.HasFlag(PacketHeaderFlags.RequestRetransmit))
             {
                 List<uint> uncached = null;
 
@@ -311,7 +388,11 @@ namespace ACE.Server.Network
                 }
 
                 NetworkStatistics.C2S_RequestsForRetransmit_Aggregate_Increment();
-                return; //cleartext crc NAK is never accompanied by additional data needed by the rest of the pipeline
+
+                // A cleartext crc NAK is never accompanied by additional data needed by the rest of the pipeline.
+                // One in an encrypted packet rides with other headers or fragments, which still need processing.
+                if (!packet.Header.HasFlag(PacketHeaderFlags.EncryptedChecksum))
+                    return;
             }
 
             #region order-insensitive "half-processing"
@@ -349,7 +430,7 @@ namespace ACE.Server.Network
             if (packet.Header.Sequence <= lastReceivedPacketSequence && packet.Header.Sequence != 0 &&
                 !(packet.Header.Flags == PacketHeaderFlags.AckSequence && packet.Header.Sequence == lastReceivedPacketSequence))
             {
-                packetLog.WarnFormat("[{0}] Packet {1} received again", session.LoggingIdentifier, packet.Header.Sequence);
+                packetLog.LogWarning("[{LoggingIdentifier}] Packet {Sequence} received again", session.LoggingIdentifier, packet.Header.Sequence);
                 return;
             }
 
@@ -358,10 +439,14 @@ namespace ACE.Server.Network
             var desiredSeq = lastReceivedPacketSequence + 1;
             if (packet.Header.Sequence > desiredSeq)
             {
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] Packet {1} received out of order", session.LoggingIdentifier, packet.Header.Sequence);
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Packet {Sequence} received out of order", session.LoggingIdentifier, packet.Header.Sequence);
 
-                if (!outOfOrderPackets.ContainsKey(packet.Header.Sequence))
+                // Hold only a packet that a retransmit request can reach.
+                // DoRequestForRetransmission ends the session for one further ahead, but it runs at most once a second, and until then every such packet was held.
+                var withinReach = packet.Header.Sequence - (desiredSeq + 1) <= CryptoSystem.MaximumEffortLevel;
+
+                if (withinReach && !outOfOrderPackets.ContainsKey(packet.Header.Sequence))
                     outOfOrderPackets.TryAdd(packet.Header.Sequence, packet);
 
                 if (desiredSeq + 2 <= packet.Header.Sequence && DateTime.UtcNow - LastRequestForRetransmitTime > new TimeSpan(0, 0, 1))
@@ -428,8 +513,8 @@ namespace ACE.Server.Network
             EnqueueSend(reqPacket);
 
             LastRequestForRetransmitTime = DateTime.UtcNow;
-            if (packetLog.IsDebugEnabled)
-                packetLog.DebugFormat("[{0}] Requested retransmit of {1}", session.LoggingIdentifier, needSeq.Select(k => k.ToString()).Aggregate((a, b) => a + ", " + b));
+            if (packetLog.IsEnabled(LogLevel.Debug))
+                packetLog.LogDebug("[{LoggingIdentifier}] Requested retransmit of {Aggregate}", session.LoggingIdentifier, needSeq.Select(k => k.ToString()).Aggregate((a, b) => a + ", " + b));
             NetworkStatistics.S2C_RequestsForRetransmit_Aggregate_Increment();
         }
 
@@ -442,8 +527,8 @@ namespace ACE.Server.Network
         /// <param name="packet">ClientPacket to handle</param>
         private void HandleOrderedPacket(ClientPacket packet)
         {
-            if (packetLog.IsDebugEnabled)
-                packetLog.DebugFormat("[{0}] Handling packet {1}", session.LoggingIdentifier, packet.Header.Sequence);
+            if (packetLog.IsEnabled(LogLevel.Debug))
+                packetLog.LogDebug("[{LoggingIdentifier}] Handling packet {Sequence}", session.LoggingIdentifier, packet.Header.Sequence);
 
             // If we have an EchoRequest flag, we should flag to respond with an echo response on next send.
             if (packet.Header.HasFlag(PacketHeaderFlags.EchoRequest))
@@ -458,8 +543,8 @@ namespace ACE.Server.Network
 
             if (packet.Header.HasFlag(PacketHeaderFlags.TimeSync))
             {
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] Incoming TimeSync TS: {1}", session.LoggingIdentifier, packet.HeaderOptional.TimeSynch);
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Incoming TimeSync TS: {TimeSynch}", session.LoggingIdentifier, packet.HeaderOptional.TimeSynch);
                 // Do something with this...
                 // Based on network traces these are not 1:1.  Server seems to send them every 20 seconds per port.
                 // Client seems to send them alternatingly every 2 or 4 seconds per port.
@@ -472,8 +557,9 @@ namespace ACE.Server.Network
             // In our current implimenation we handle all roles in this one server.
             if (packet.Header.HasFlag(PacketHeaderFlags.LoginRequest))
             {
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] LoginRequest", session.LoggingIdentifier);
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] LoginRequest", session.LoggingIdentifier);
+                LoginRequestReceived = true;
                 AuthenticationHandler.HandleLoginRequest(packet, session);
                 return;
             }
@@ -493,8 +579,16 @@ namespace ACE.Server.Network
         /// <param name="fragment">ClientPacketFragment to process</param>
         private void ProcessFragment(ClientPacketFragment fragment)
         {
-            if (packetLog.IsDebugEnabled)
-                packetLog.DebugFormat("[{0}] Processing fragment {1}", session.LoggingIdentifier, fragment.Header.Sequence);
+            if (packetLog.IsEnabled(LogLevel.Debug))
+                packetLog.LogDebug("[{LoggingIdentifier}] Processing fragment {Sequence}", session.LoggingIdentifier, fragment.Header.Sequence);
+
+            // This message was handled already, or it is complete and waits for its turn. A message of 0 fragments would never be complete.
+            if (fragment.Header.Sequence <= lastReceivedFragmentSequence || fragment.Header.Count == 0 || outOfOrderFragments.ContainsKey(fragment.Header.Sequence))
+            {
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Fragment {Sequence} is not needed, lastReceivedFragmentSequence = {LastReceivedFragmentSequence}", session.LoggingIdentifier, fragment.Header.Sequence, lastReceivedFragmentSequence);
+                return;
+            }
 
             ClientMessage message = null;
 
@@ -502,43 +596,48 @@ namespace ACE.Server.Network
             if (fragment.Header.Count != 1)
             {
                 // Packet is split
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] Fragment {1} is split, this index {2} of {3} fragments", session.LoggingIdentifier, fragment.Header.Sequence, fragment.Header.Index, fragment.Header.Count);
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Fragment {Sequence} is split, this index {Index} of {Count} fragments", session.LoggingIdentifier, fragment.Header.Sequence, fragment.Header.Index, fragment.Header.Count);
 
                 if (partialFragments.TryGetValue(fragment.Header.Sequence, out var buffer))
                 {
                     // Existing buffer, add this to it and check if we are finally complete.
-                    buffer.AddFragment(fragment);
-                    if (packetLog.IsDebugEnabled)
-                        packetLog.DebugFormat("[{0}] Added fragment {1} to existing buffer. Buffer at {2} of {3}", session.LoggingIdentifier, fragment.Header.Sequence, buffer.Count, buffer.TotalFragments);
+                    if (!TryHoldFragments(1))
+                        return;
+                    if (!buffer.AddFragment(fragment))
+                        Interlocked.Decrement(ref heldFragments);
+                    if (packetLog.IsEnabled(LogLevel.Debug))
+                        packetLog.LogDebug("[{LoggingIdentifier}] Added fragment {Sequence} to existing buffer. Buffer at {Count} of {TotalFragments}", session.LoggingIdentifier, fragment.Header.Sequence, buffer.Count, buffer.TotalFragments);
                     if (buffer.Complete)
                     {
                         // The buffer is complete, so we can go ahead and handle
-                        if (packetLog.IsDebugEnabled)
-                            packetLog.DebugFormat("[{0}] Buffer {1} is complete", session.LoggingIdentifier, buffer.Sequence);
+                        if (packetLog.IsEnabled(LogLevel.Debug))
+                            packetLog.LogDebug("[{LoggingIdentifier}] Buffer {Sequence} is complete", session.LoggingIdentifier, buffer.Sequence);
                         message = buffer.TryGetMessage();
-                        MessageBuffer removed = null;
-                        partialFragments.TryRemove(fragment.Header.Sequence, out removed);
+                        if (partialFragments.TryRemove(fragment.Header.Sequence, out _))
+                            Interlocked.Add(ref heldFragments, -buffer.Count);
                     }
                 }
                 else
                 {
                     // No existing buffer, so add a new one for this fragment sequence.
-                    if (packetLog.IsDebugEnabled)
-                        packetLog.DebugFormat("[{0}] Creating new buffer {1} for this split fragment", session.LoggingIdentifier, fragment.Header.Sequence);
+                    if (!TryHoldFragments(1))
+                        return;
+                    if (packetLog.IsEnabled(LogLevel.Debug))
+                        packetLog.LogDebug("[{LoggingIdentifier}] Creating new buffer {Sequence} for this split fragment", session.LoggingIdentifier, fragment.Header.Sequence);
                     var newBuffer = new MessageBuffer(fragment.Header.Sequence, fragment.Header.Count);
                     newBuffer.AddFragment(fragment);
 
-                    if (packetLog.IsDebugEnabled)
-                        packetLog.DebugFormat("[{0}] Added fragment {1} to the new buffer. Buffer at {2} of {3}", session.LoggingIdentifier, fragment.Header.Sequence, newBuffer.Count, newBuffer.TotalFragments);
+                    if (packetLog.IsEnabled(LogLevel.Debug))
+                        packetLog.LogDebug("[{LoggingIdentifier}] Added fragment {Sequence} to the new buffer. Buffer at {Count} of {TotalFragments}", session.LoggingIdentifier, fragment.Header.Sequence, newBuffer.Count, newBuffer.TotalFragments);
                     partialFragments.TryAdd(fragment.Header.Sequence, newBuffer);
                 }
             }
             else
             {
                 // Packet is not split, proceed with handling it.
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] Fragment {1} is not split", session.LoggingIdentifier, fragment.Header.Sequence);
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Fragment {Sequence} is not split", session.LoggingIdentifier, fragment.Header.Sequence);
 
                 if (fragment.Data.Length >= 4) // ClientMessage must be a minimum of 4 bytes in length
                     message = new ClientMessage(fragment.Data);
@@ -550,17 +649,43 @@ namespace ACE.Server.Network
                 // First check if this message is the next sequence, if it is not, add it to our outOfOrderFragments
                 if (fragment.Header.Sequence == lastReceivedFragmentSequence + 1)
                 {
-                    if (packetLog.IsDebugEnabled)
-                        packetLog.DebugFormat("[{0}] Handling fragment {1}", session.LoggingIdentifier, fragment.Header.Sequence);
+                    if (packetLog.IsEnabled(LogLevel.Debug))
+                        packetLog.LogDebug("[{LoggingIdentifier}] Handling fragment {Sequence}", session.LoggingIdentifier, fragment.Header.Sequence);
                     HandleFragment(message);
                 }
                 else
                 {
-                    if (packetLog.IsDebugEnabled)
-                        packetLog.DebugFormat("[{0}] Fragment {1} is early, lastReceivedFragmentSequence = {2}", session.LoggingIdentifier, fragment.Header.Sequence, lastReceivedFragmentSequence);
-                    outOfOrderFragments.TryAdd(fragment.Header.Sequence, message);
+                    if (packetLog.IsEnabled(LogLevel.Debug))
+                        packetLog.LogDebug("[{LoggingIdentifier}] Fragment {Sequence} is early, lastReceivedFragmentSequence = {LastReceivedFragmentSequence}", session.LoggingIdentifier, fragment.Header.Sequence, lastReceivedFragmentSequence);
+                    if (TryHoldFragments(FragmentsHeldBy(message)))
+                        outOfOrderFragments.TryAdd(fragment.Header.Sequence, message);
                 }
             }
+        }
+
+        /// <summary>
+        /// What a complete message counts as while it waits: the fragments its data would fill
+        /// </summary>
+        private static int FragmentsHeldBy(ClientMessage message)
+        {
+            return (int)((message.Data.Length + PacketFragment.MaxFragmentDataSize - 1) / PacketFragment.MaxFragmentDataSize);
+        }
+
+        /// <summary>
+        /// Counts fragments that are about to be held. False when that would be more than MaxHeldFragments: they are not to be kept, and the session is terminated.
+        /// </summary>
+        private bool TryHoldFragments(int count)
+        {
+            if (Interlocked.Add(ref heldFragments, count) <= MaxHeldFragments)
+                return true;
+
+            Interlocked.Add(ref heldFragments, -count);
+
+            // Terminate() starts the time a session is given to send its last packets, so it is called once
+            if (session.PendingTermination == null)
+                session.Terminate(SessionTerminationReason.AbnormalSequenceReceived, extraReason: $"more than {MaxHeldFragments} fragments held for messages that could not be handled yet");
+
+            return false;
         }
 
         /// <summary>
@@ -580,8 +705,8 @@ namespace ACE.Server.Network
         {
             while (outOfOrderPackets.TryRemove(lastReceivedPacketSequence + 1, out var packet))
             {
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] Ready to handle out-of-order packet {1}", session.LoggingIdentifier, packet.Header.Sequence);
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Ready to handle out-of-order packet {Sequence}", session.LoggingIdentifier, packet.Header.Sequence);
                 HandleOrderedPacket(packet);
             }
         }
@@ -593,8 +718,10 @@ namespace ACE.Server.Network
         {
             while (outOfOrderFragments.TryRemove(lastReceivedFragmentSequence + 1, out var message))
             {
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] Ready to handle out of order fragment {1}", session.LoggingIdentifier, lastReceivedFragmentSequence + 1);
+                Interlocked.Add(ref heldFragments, -FragmentsHeldBy(message));
+
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Ready to handle out of order fragment {ExpectedSequence}", session.LoggingIdentifier, lastReceivedFragmentSequence + 1);
                 HandleFragment(message);
             }
         }
@@ -637,11 +764,11 @@ namespace ACE.Server.Network
                 echoDiff++;
 
                 if (echoDiff >= EchoLogInterval)
-                    log.Warn($"{session.Player.Name} - TimeSync error: {echoDiff} (diff: {diff})");
+                    log.LogWarning("{Name} - TimeSync error: {EchoDiff} (diff: {Diff})", session.Player.Name, echoDiff, diff);
 
                 if (echoDiff >= EchoInterval)
                 {
-                    log.Error($"{session.Player.Name} - disconnected for speedhacking");
+                    log.LogError("{Name} - disconnected for speedhacking", session.Player.Name);
 
                     var actionChain = new ActionChain();
                     actionChain.AddAction(session.Player, () =>
@@ -661,7 +788,7 @@ namespace ACE.Server.Network
             else if (echoDiff > 0)
             {
                 if (echoDiff > EchoLogInterval)
-                    log.Warn($"{session.Player.Name} - Diff: {diff}");
+                    log.LogWarning("{Name} - Diff: {Diff}", session.Player.Name, diff);
 
                 lastDiff = 0;
                 echoDiff = 0;
@@ -678,6 +805,7 @@ namespace ACE.Server.Network
 
                 // Debug.Assert(clientTime == -1f, "Multiple EchoRequests before Flush, potential issue with network logic!");
                 currentBundle.ClientTime = clientTime;
+                currentBundle.ClientTimeReceived = Stopwatch.GetTimestamp();
                 currentBundle.EncryptedChecksum = true;
             }
         }
@@ -698,131 +826,160 @@ namespace ACE.Server.Network
         {
             if (cachedPackets.TryGetValue(sequence, out var cachedPacket))
             {
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] Retransmit {1}", session.LoggingIdentifier, sequence);
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Retransmit {Sequence}", session.LoggingIdentifier, sequence);
 
-                if (!cachedPacket.Header.HasFlag(PacketHeaderFlags.Retransmission))
-                    cachedPacket.Header.Flags |= PacketHeaderFlags.Retransmission;
+                // The cached bytes stay as they were first sent. The flag, and the checksum that goes with it, are written into a copy.
+                var length = cachedPacket.Data.Length;
+                Span<byte> datagram = length <= packetBufferSize ? stackalloc byte[length] : new byte[length];
 
-                SendPacketRaw(cachedPacket);
+                cachedPacket.Data.CopyTo(datagram);
+                cachedPacket.WriteHeader(datagram, cachedPacket.Flags | PacketHeaderFlags.Retransmission, ServerId, packetIteration);
+
+                SendPacketRaw(datagram);
 
                 return true;
             }
 
-            if (packetLog.IsDebugEnabled)
+            if (packetLog.IsEnabled(LogLevel.Debug))
             {
                 if (cachedPackets.Count > 0)
                 {
                     // This is to catch a race condition between .Count and .Min() and .Max()
                     try
                     {
-                        packetLog.DebugFormat("Session {0}\\{1} ({2}:{3}) retransmit requested packet {4} not in cache. Cache range {5} - {6}.", session.Network?.ClientId, session.EndPointC2S, session.Account, session.Player?.Name, sequence, cachedPackets.Keys.Min(), cachedPackets.Keys.Max());
+                        packetLog.LogDebug("Session {ClientId}\\{EndPointC2S} ({Account}:{Name}) retransmit requested packet {Sequence} not in cache. Cache range {Min} - {Max}.", session.Network?.ClientId, session.EndPointC2S, session.Account, session.Player?.Name, sequence, cachedPackets.Keys.Min(), cachedPackets.Keys.Max());
                     }
                     catch
                     {
-                        packetLog.DebugFormat("Session {0}\\{1} ({2}:{3}) retransmit requested packet {4} not in cache. Cache is empty. Race condition threw exception.", session.Network?.ClientId, session.EndPointC2S, session.Account, session.Player?.Name, sequence);
+                        packetLog.LogDebug("Session {ClientId}\\{EndPointC2S} ({Account}:{Name}) retransmit requested packet {Sequence} not in cache. Cache is empty. Race condition threw exception.", session.Network?.ClientId, session.EndPointC2S, session.Account, session.Player?.Name, sequence);
                     }
                 }
                 else
-                    packetLog.DebugFormat("Session {0}\\{1} ({2}:{3}) retransmit requested packet {4} not in cache. Cache is empty.", session.Network?.ClientId, session.EndPointC2S, session.Account, session.Player?.Name, sequence);
+                    packetLog.LogDebug("Session {ClientId}\\{EndPointC2S} ({Account}:{Name}) retransmit requested packet {Sequence} not in cache. Cache is empty.", session.Network?.ClientId, session.EndPointC2S, session.Account, session.Player?.Name, sequence);
             }
 
             return false;
         }
 
+        private const ushort packetIteration = 0x01;
+
         private void FlushPackets()
         {
             while (packetQueue.TryDequeue(out var packet))
             {
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] Flushing packets, count {1}", session.LoggingIdentifier, packetQueue.Count);
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Flushing packets, count {Count}", session.LoggingIdentifier, packetQueue.Count);
 
-                if (packet.Header.HasFlag(PacketHeaderFlags.EncryptedChecksum) && ConnectionData.PacketSequence.CurrentValue == 0)
+                if ((packet.Flags & PacketHeaderFlags.EncryptedChecksum) != 0 && ConnectionData.PacketSequence.CurrentValue == 0)
                     ConnectionData.PacketSequence = new Sequence.UIntSequence(1);
 
-                bool isNak = packet.Header.Flags.HasFlag(PacketHeaderFlags.RequestRetransmit);
+                bool isNak = (packet.Flags & PacketHeaderFlags.RequestRetransmit) != 0;
+                bool isRejectRetransmit = (packet.Flags & PacketHeaderFlags.RejectRetransmit) != 0;
 
                 // If we are only ACKing, then we don't seem to have to increment the sequence
-                if (packet.Header.Flags == PacketHeaderFlags.AckSequence || isNak)
-                    packet.Header.Sequence = ConnectionData.PacketSequence.CurrentValue;
+                // The same goes for a NAK and for the reject of one: with a cleartext checksum they take no key,
+                // and the client takes the next key with every new sequence number
+                if (packet.Flags == PacketHeaderFlags.AckSequence || isNak || isRejectRetransmit)
+                    packet.Sequence = ConnectionData.PacketSequence.CurrentValue;
                 else
-                    packet.Header.Sequence = ConnectionData.PacketSequence.NextValue;
-                packet.Header.Id = ServerId;
-                packet.Header.Iteration = 0x01;
-                packet.Header.Time = (ushort)Timers.PortalYearTicks;
+                    packet.Sequence = ConnectionData.PacketSequence.NextValue;
+                packet.Time = (ushort)Timers.PortalYearTicks;
 
-                if (packet.Header.Sequence >= 2u && !isNak)
-                    cachedPackets.TryAdd(packet.Header.Sequence, packet);
+                FinishPacket(packet);
+
+                // A request for retransmission can find the packet from here on. Its bytes are complete, and nothing writes to them again.
+                if (packet.Sequence >= 2u && !isNak && !isRejectRetransmit)
+                    cachedPackets.TryAdd(packet.Sequence, packet);
 
                 SendPacket(packet);
+
+                if (packet == connectRequest)
+                    connectRequestSent = true;
             }
         }
 
-        private void SendPacket(ServerPacket packet)
+        /// <summary>
+        /// Completes the bytes of a packet for its first send: it takes its key, and its header is written
+        /// </summary>
+        private void FinishPacket(WirePacket packet)
         {
-            if (packetLog.IsDebugEnabled)
-                packetLog.DebugFormat("[{0}] Sending packet {1}", session.LoggingIdentifier, packet.GetHashCode());
-            NetworkStatistics.S2C_Packets_Aggregate_Increment();
+            packet.KeyedPayloadChecksum = packet.PayloadChecksum;
 
-            if (packet.Header.HasFlag(PacketHeaderFlags.EncryptedChecksum))
+            if ((packet.Flags & PacketHeaderFlags.EncryptedChecksum) != 0)
             {
                 uint issacXor = ConnectionData.IssacServer.Next();
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] Setting Issac for packet {1} to {2}", session.LoggingIdentifier, packet.GetHashCode(), issacXor);
-                packet.IssacXor = issacXor;
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Setting Issac for packet {HashCode} to {IssacXor}", session.LoggingIdentifier, packet.GetHashCode(), issacXor);
+                packet.KeyedPayloadChecksum ^= issacXor;
             }
 
-            SendPacketRaw(packet);
+            packet.WriteHeader(packet.Data, packet.Flags, ServerId, packetIteration);
         }
 
-        private void SendPacketRaw(ServerPacket packet)
+        private void SendPacket(WirePacket packet)
         {
-            byte[] buffer = ArrayPool<byte>.Shared.Rent((int)(PacketHeader.HeaderSize + (packet.Data?.Length ?? 0) + (packet.Fragments.Count * PacketFragment.MaxFragementSize)));
+            if (packetLog.IsEnabled(LogLevel.Debug))
+                packetLog.LogDebug("[{LoggingIdentifier}] Sending packet {HashCode}", session.LoggingIdentifier, packet.GetHashCode());
+            NetworkStatistics.S2C_Packets_Aggregate_Increment();
+
+            if (packetLog.IsEnabled(LogLevel.Debug))
+                packetLog.LogDebug("{Packet}", packet);
+
+            SendPacketRaw(packet.Data);
+        }
+
+        /// <summary>
+        /// Sends the bytes of a finished packet: a first send, a retransmission, or the ConnectRequest again
+        /// </summary>
+        private void SendPacketRaw(ReadOnlySpan<byte> datagram)
+        {
+            // On connection to server, client expects response on the connection it initiated, once that occurs, the client connects to the +1 port and then the server transmits on that connection, while the client continues to transmit on the initial port.
+            var socket = (session.EndPointS2C is null) ? connectionC2S.Socket : connectionS2C.Socket;
+            var endPoint = (session.EndPointS2C is null) ? session.EndPointC2S : session.EndPointS2C;
+
+            if (packetLog.IsEnabled(LogLevel.Debug))
+            {
+                var listenerEndpoint = (System.Net.IPEndPoint)socket.LocalEndPoint;
+                var sb = new StringBuilder();
+                sb.AppendLine(String.Format("[{5}] Sending Packet (Len: {0}) [{1}:{2}=>{3}:{4}]", datagram.Length, listenerEndpoint.Address, listenerEndpoint.Port, endPoint.Address, endPoint.Port, session.Network.ClientId));
+                sb.AppendLine(datagram.ToArray().BuildPacketString());
+                packetLog.LogDebug("{Sb}", sb);
+            }
 
             try
             {
-                // On connection to server, client expects response on the connection it initiated, once that occurs, the client connects to the +1 port and then the server transmits on that connection, while the client continues to transmit on the initial port.
-                var socket = (session.EndPointS2C is null) ? connectionC2S.Socket : connectionS2C.Socket;
-                var endPoint = (session.EndPointS2C is null) ? session.EndPointC2S : session.EndPointS2C;
-
-                packet.CreateReadyToSendPacket(buffer, out var size);
-
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("{0}", packet);
-
-                if (packetLog.IsDebugEnabled)
-                {
-                    var listenerEndpoint = (System.Net.IPEndPoint)socket.LocalEndPoint;
-                    var sb = new StringBuilder();
-                    sb.AppendLine(String.Format("[{5}] Sending Packet (Len: {0}) [{1}:{2}=>{3}:{4}]", size, listenerEndpoint.Address, listenerEndpoint.Port, endPoint.Address, endPoint.Port, session.Network.ClientId));
-                    sb.AppendLine(buffer.BuildPacketString(0, size));
-                    packetLog.DebugFormat("{0}", sb);
-                }
-
-                try
-                {
-                    socket.SendTo(buffer, size, SocketFlags.None, endPoint);
-                }
-                catch (SocketException ex)
-                {
-                    // Unhandled Exception: System.Net.Sockets.SocketException: A message sent on a datagram socket was larger than the internal message buffer or some other network limit, or the buffer used to receive a datagram into was smaller than the datagram itself
-                    // at System.Net.Sockets.Socket.UpdateStatusAfterSocketErrorAndThrowException(SocketError error, String callerName)
-                    // at System.Net.Sockets.Socket.SendTo(Byte[] buffer, Int32 offset, Int32 size, SocketFlags socketFlags, EndPoint remoteEP)
-
-                    var listenerEndpoint = (System.Net.IPEndPoint)socket.LocalEndPoint;
-                    var sb = new StringBuilder();
-                    sb.AppendLine(ex.ToString());
-                    sb.AppendLine(String.Format("[{5}] Sending Packet (Len: {0}) [{1}:{2}=>{3}:{4}]", buffer.Length, listenerEndpoint.Address, listenerEndpoint.Port, endPoint.Address, endPoint.Port, session.Network.ClientId));
-                    log.Error(sb.ToString());
-
-                    session.Terminate(SessionTerminationReason.SendToSocketException, null, null, ex.Message);
-                }
+                socket.SendTo(datagram, SocketFlags.None, endPoint);
             }
-            finally
+            catch (SocketException ex)
             {
-                ArrayPool<byte>.Shared.Return(buffer);
+                // Unhandled Exception: System.Net.Sockets.SocketException: A message sent on a datagram socket was larger than the internal message buffer or some other network limit, or the buffer used to receive a datagram into was smaller than the datagram itself
+                // at System.Net.Sockets.Socket.UpdateStatusAfterSocketErrorAndThrowException(SocketError error, String callerName)
+                // at System.Net.Sockets.Socket.SendTo(Byte[] buffer, Int32 offset, Int32 size, SocketFlags socketFlags, EndPoint remoteEP)
+
+                var listenerEndpoint = (System.Net.IPEndPoint)socket.LocalEndPoint;
+                var sb = new StringBuilder();
+                sb.AppendLine(ex.ToString());
+                sb.AppendLine(String.Format("[{5}] Sending Packet (Len: {0}) [{1}:{2}=>{3}:{4}]", datagram.Length, listenerEndpoint.Address, listenerEndpoint.Port, endPoint.Address, endPoint.Port, session.Network.ClientId));
+                log.LogError("{Message:l}", sb.ToString());
+
+                session.Terminate(SessionTerminationReason.SendToSocketException, null, null, ex.Message);
             }
         }
+
+        /// <summary>
+        /// The most bytes SendBundle writes for one packet.<para />
+        /// It adds the tail of a message of an exact multiple of MaxFragmentDataSize where there is no room for it (see FragmentCursor.TailSize),
+        /// so a packet can pass MaxPacketSize by less than one fragment.
+        /// </summary>
+        private const int packetBufferSize = PacketHeader.HeaderSize + ServerPacket.MaxPacketSize + PacketFragment.MaxFragementSize;
+
+        // What SendBundle works in belongs to the thread and not to the session:
+        // Update can run on two threads for one session (NetworkManager.SendLoginRequestReject calls it from the receive thread).
+        [ThreadStatic]
+        private static List<FragmentCursor> bundleFragments;
+        [ThreadStatic]
+        private static byte[] packetBuffer;
 
         /// <summary>
         /// This function handles turning a bundle of messages (representing all messages accrued in a timeslice),
@@ -832,53 +989,59 @@ namespace ACE.Server.Network
         /// <param name="bundle"></param>
         private void SendBundle(NetworkBundle bundle, GameMessageGroup group)
         {
-            if (packetLog.IsDebugEnabled)
-                packetLog.DebugFormat("[{0}] Sending Bundle", session.LoggingIdentifier);
+            if (packetLog.IsEnabled(LogLevel.Debug))
+                packetLog.LogDebug("[{LoggingIdentifier}] Sending Bundle", session.LoggingIdentifier);
 
             bool writeOptionalHeaders = true;
 
-            List<MessageFragment> fragments = new List<MessageFragment>();
+            var fragments = bundleFragments ??= new List<FragmentCursor>();
+            var buffer = packetBuffer ??= new byte[packetBufferSize];
 
-            // Pull all messages out and create MessageFragment objects
+            fragments.Clear();
+
+            // Pull all messages out and note where each one stands
             while (bundle.HasMoreMessages)
             {
                 var message = bundle.Dequeue();
 
-                var fragment = new MessageFragment(message, ConnectionData.FragmentSequence++);
-                fragments.Add(fragment);
+                fragments.Add(new FragmentCursor(message, ConnectionData.FragmentSequence++));
             }
 
-            if (packetLog.IsDebugEnabled)
-                packetLog.DebugFormat("[{0}] Bundle Fragment Count: {1}", session.LoggingIdentifier, fragments.Count);
+            if (packetLog.IsEnabled(LogLevel.Debug))
+                packetLog.LogDebug("[{LoggingIdentifier}] Bundle Fragment Count: {Count}", session.LoggingIdentifier, fragments.Count);
 
             // Loop through while we have fragements
             while (fragments.Count > 0 || writeOptionalHeaders)
             {
-                ServerPacket packet = new ServerPacket();
-                PacketHeader packetHeader = packet.Header;
+                // The packet is written into the buffer, behind the place of its header. At the end it is copied to an array of its own size.
+                PacketHeaderFlags flags = PacketHeaderFlags.None;
+                int offset = PacketHeader.HeaderSize;
+                uint payloadChecksum = 0u;
 
                 if (fragments.Count > 0)
-                    packetHeader.Flags |= PacketHeaderFlags.BlobFragments;
+                    flags |= PacketHeaderFlags.BlobFragments;
 
                 if (bundle.EncryptedChecksum)
-                    packetHeader.Flags |= PacketHeaderFlags.EncryptedChecksum;
+                    flags |= PacketHeaderFlags.EncryptedChecksum;
 
                 int availableSpace = ServerPacket.MaxPacketSize;
 
                 // Pull first message and see if it is a large one
-                var firstMessage = fragments.FirstOrDefault();
-                if (firstMessage != null)
+                if (fragments.Count > 0)
                 {
+                    var messages = CollectionsMarshal.AsSpan(fragments);
+                    ref var firstMessage = ref messages[0];
+
                     // If a large message send only this one, filling the whole packet
                     if (firstMessage.DataRemaining >= availableSpace)
                     {
-                        if (packetLog.IsDebugEnabled)
-                            packetLog.DebugFormat("[{0}] Sending large fragment", session.LoggingIdentifier);
-                        ServerPacketFragment spf = firstMessage.GetNextFragment();
-                        packet.Fragments.Add(spf);
-                        availableSpace -= spf.Length;
+                        if (packetLog.IsEnabled(LogLevel.Debug))
+                            packetLog.LogDebug("[{LoggingIdentifier}] Sending large fragment", session.LoggingIdentifier);
+                        int size = firstMessage.WriteNextFragment(buffer.AsSpan(offset), ref payloadChecksum);
+                        offset += size;
+                        availableSpace -= size;
                         if (firstMessage.DataRemaining <= 0)
-                            fragments.Remove(firstMessage);
+                            fragments.RemoveAt(0);
                     }
                     // Otherwise we'll write any optional headers and process any small messages that will fit
                     else
@@ -886,100 +1049,125 @@ namespace ACE.Server.Network
                         if (writeOptionalHeaders)
                         {
                             writeOptionalHeaders = false;
-                            WriteOptionalHeaders(bundle, packet);
-                            if (packet.Data != null)
-                                availableSpace -= (int)packet.Data.Length;
+                            int size = WriteOptionalHeaders(bundle, buffer.AsSpan(offset), ref flags);
+                            if (size > 0)
+                            {
+                                payloadChecksum += Hash32.Calculate(buffer.AsSpan(offset), size);
+                                offset += size;
+                                availableSpace -= size;
+                            }
                         }
 
-                        // Create a list to remove completed messages after iterator
-                        List<MessageFragment> removeList = new List<MessageFragment>();
+                        // The messages that still have data move to the front of the list, in their order. The others leave it.
+                        int unfinished = 0;
 
-                        foreach (MessageFragment fragment in fragments)
+                        for (int i = 0; i < messages.Length; i++)
                         {
+                            ref var fragment = ref messages[i];
                             bool fragmentSkipped = false;
 
                             // Is this a large fragment and does it have a tail that needs sending?
                             if (!fragment.TailSent && availableSpace >= fragment.TailSize)
                             {
-                                if (packetLog.IsDebugEnabled)
-                                    packetLog.DebugFormat("[{0}] Sending tail fragment", session.LoggingIdentifier);
-                                ServerPacketFragment spf = fragment.GetTailFragment();
-                                packet.Fragments.Add(spf);
-                                availableSpace -= spf.Length;
+                                if (packetLog.IsEnabled(LogLevel.Debug))
+                                    packetLog.LogDebug("[{LoggingIdentifier}] Sending tail fragment", session.LoggingIdentifier);
+                                int size = fragment.WriteTailFragment(buffer.AsSpan(offset), ref payloadChecksum);
+                                offset += size;
+                                availableSpace -= size;
                             }
                             // Otherwise will this message fit in the remaining space?
                             else if (availableSpace >= fragment.NextSize)
                             {
-                                if (packetLog.IsDebugEnabled)
-                                    packetLog.DebugFormat("[{0}] Sending small message", session.LoggingIdentifier);
-                                ServerPacketFragment spf = fragment.GetNextFragment();
-                                packet.Fragments.Add(spf);
-                                availableSpace -= spf.Length;
+                                if (packetLog.IsEnabled(LogLevel.Debug))
+                                    packetLog.LogDebug("[{LoggingIdentifier}] Sending small message", session.LoggingIdentifier);
+                                int size = fragment.WriteNextFragment(buffer.AsSpan(offset), ref payloadChecksum);
+                                offset += size;
+                                availableSpace -= size;
                             }
                             else
                                 fragmentSkipped = true;
 
-                            // If message is out of data, set to remove it
-                            if (fragment.DataRemaining <= 0)
-                                removeList.Add(fragment);
+                            // If message is out of data, it is not kept
+                            if (fragment.DataRemaining > 0)
+                                messages[unfinished++] = fragment;
 
                             // UIQueue messages must go out in order. Otherwise, you might see an NPC's tells in an order that doesn't match their defined emotes.
                             if (fragmentSkipped && group == GameMessageGroup.UIQueue)
+                            {
+                                // The messages behind this one stay as they are
+                                for (int j = i + 1; j < messages.Length; j++)
+                                    messages[unfinished++] = messages[j];
+
                                 break;
+                            }
                         }
 
                         // Remove all completed messages
-                        fragments.RemoveAll(x => removeList.Contains(x));
+                        fragments.RemoveRange(unfinished, fragments.Count - unfinished);
                     }
                 }
                 // If no messages, write optional headers
                 else
                 {
-                    if (packetLog.IsDebugEnabled)
-                        packetLog.DebugFormat("[{0}] No messages, just sending optional headers", session.LoggingIdentifier);
+                    if (packetLog.IsEnabled(LogLevel.Debug))
+                        packetLog.LogDebug("[{LoggingIdentifier}] No messages, just sending optional headers", session.LoggingIdentifier);
                     if (writeOptionalHeaders)
                     {
                         writeOptionalHeaders = false;
-                        WriteOptionalHeaders(bundle, packet);
-                        if (packet.Data != null)
-                            availableSpace -= (int)packet.Data.Length;
+                        int size = WriteOptionalHeaders(bundle, buffer.AsSpan(offset), ref flags);
+                        if (size > 0)
+                        {
+                            payloadChecksum += Hash32.Calculate(buffer.AsSpan(offset), size);
+                            offset += size;
+                            availableSpace -= size;
+                        }
                     }
                 }
-                EnqueueSend(packet);
+
+                if (!isReleased) // Session has been removed
+                    packetQueue.Enqueue(new WirePacket(buffer.AsSpan(0, offset).ToArray(), flags, payloadChecksum));
             }
         }
 
-        private void WriteOptionalHeaders(NetworkBundle bundle, ServerPacket packet)
+        /// <summary>
+        /// Writes the bundle's optional headers to the start of buffer, and adds their flags to flags
+        /// </summary>
+        /// <returns>The number of bytes written</returns>
+        private int WriteOptionalHeaders(NetworkBundle bundle, Span<byte> buffer, ref PacketHeaderFlags flags)
         {
-            PacketHeader packetHeader = packet.Header;
+            int size = 0;
 
             if (bundle.SendAck) // 0x4000
             {
-                packetHeader.Flags |= PacketHeaderFlags.AckSequence;
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] Outgoing AckSeq: {1}", session.LoggingIdentifier, lastReceivedPacketSequence);
-                packet.InitializeDataWriter();
-                packet.DataWriter.Write(lastReceivedPacketSequence);
+                flags |= PacketHeaderFlags.AckSequence;
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Outgoing AckSeq: {LastReceivedPacketSequence}", session.LoggingIdentifier, lastReceivedPacketSequence);
+                BinaryPrimitives.WriteUInt32LittleEndian(buffer.Slice(size), lastReceivedPacketSequence);
+                size += sizeof(uint);
             }
 
             if (bundle.TimeSync) // 0x1000000
             {
-                packetHeader.Flags |= PacketHeaderFlags.TimeSync;
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] Outgoing TimeSync TS: {1}", session.LoggingIdentifier, Timers.PortalYearTicks);
-                packet.InitializeDataWriter();
-                packet.DataWriter.Write(Timers.PortalYearTicks);
+                flags |= PacketHeaderFlags.TimeSync;
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Outgoing TimeSync TS: {PortalYearTicks}", session.LoggingIdentifier, Timers.PortalYearTicks);
+                BinaryPrimitives.WriteDoubleLittleEndian(buffer.Slice(size), Timers.PortalYearTicks);
+                size += sizeof(double);
             }
 
             if (bundle.ClientTime != -1f) // 0x4000000
             {
-                packetHeader.Flags |= PacketHeaderFlags.EchoResponse;
-                if (packetLog.IsDebugEnabled)
-                    packetLog.DebugFormat("[{0}] Outgoing EchoResponse: {1}", session.LoggingIdentifier, bundle.ClientTime);
-                packet.InitializeDataWriter();
-                packet.DataWriter.Write(bundle.ClientTime);
-                packet.DataWriter.Write((float)Timers.PortalYearTicks - bundle.ClientTime);
+                flags |= PacketHeaderFlags.EchoResponse;
+                if (packetLog.IsEnabled(LogLevel.Debug))
+                    packetLog.LogDebug("[{LoggingIdentifier}] Outgoing EchoResponse: {ClientTime}", session.LoggingIdentifier, bundle.ClientTime);
+                BinaryPrimitives.WriteSingleLittleEndian(buffer.Slice(size), bundle.ClientTime);
+                // The holding time: the seconds between the EchoRequest's arrival and this reply.
+                // The client takes its round trip as (its time now) - (the echoed time) - (the holding time).
+                BinaryPrimitives.WriteSingleLittleEndian(buffer.Slice(size + sizeof(float)), (float)Stopwatch.GetElapsedTime(bundle.ClientTimeReceived).TotalSeconds);
+                size += 2 * sizeof(float);
             }
+
+            return size;
         }
 
 
@@ -994,7 +1182,10 @@ namespace ACE.Server.Network
             isReleased = true;
 
             for (int i = 0; i < currentBundles.Length; i++)
+            {
                 currentBundles[i] = null;
+                spareBundles[i] = null;
+            }
 
             outOfOrderPackets.Clear();
             partialFragments.Clear();
